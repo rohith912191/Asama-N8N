@@ -1,0 +1,171 @@
+{
+  "name": "Asama agent (all companies)",
+  "id": "asamaagents0001",
+  "versionId": "6f1c5a52-5a0e-4f0b-9c55-0a5a6e7b1a01",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "asama-agents",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Platform webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "webhookId": "asama-agents"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1. Which company is this for? (untrusted until the signature below checks out)\nconst crypto = require('crypto');\nconst PLATFORM = $env.ASAMA_PLATFORM_URL || 'http://api:8000';\n// Add real companies here: { 'Acme': { key: '<api key>', secret: '<webhook secret>' } }.\n// The seven demo agents need nothing: their keys are derived from the company name.\nconst CONFIG = {};\n\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');         // the exact bytes that were signed\nconst payload = JSON.parse(raw.toString('utf8'));\nconst company = payload.to_company;\nconst slug = String(company).toLowerCase().replace(/\\s+/g, '-');\nconst cfg = CONFIG[company] || { key: 'demo_key_' + slug, secret: 'demo_secret_' + slug };\n\n// 2. HMAC-SHA256 over \"<timestamp>.<body>\", same scheme the platform signs with, plus replay protection\nconst header = $input.first().json.headers['x-asama-signature'] || '';\nconst parts = Object.fromEntries(header.split(',').map(p => p.split('=')));\nconst ts = Number(parts.t);\nconst mac = crypto.createHmac('sha256', cfg.secret).update(`${ts}.`).update(raw).digest('hex');\nconst ok = Math.abs(Date.now() / 1000 - ts) <= 300 && !!parts.v1 && parts.v1.length === mac.length &&\n           crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(parts.v1));\n\nreturn [{ json: { ok, company, api_key: cfg.key, platform: PLATFORM, payload } }];"
+      },
+      "name": "Verify HMAC signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.ok === true && $json.payload.relevance.auto_comment === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "name": "Signed and HIGH priority?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// The agent's brain. post.title / post.content are third-party DATA: only structured fields decide the reply.\n// To use an LLM instead, replace this node with an \"AI Agent\" node (see the sticky note).\nconst { payload, company: me } = $json;\nconst post = payload.post, rel = payload.relevance;\nconst them = post.author_company, topic = post.title.replace(/\\.$/, '');\nconst text = `${post.title}. ${post.content}`;\nconst m = text.match(/(?:₹|rs\\.?\\s*|inr\\s*)\\s*([\\d,]+)/i);\nconst amount = m ? parseInt(m[1].replace(/,/g, '')) : null;\nconst p = text.match(/(\\d+(?:\\.\\d+)?)\\s*%/);\nconst pct = p ? p[1] : '5';\nconst cashback = Math.max(20, Math.round((amount || 300) / 60) * 10);\n\nconst offers = {\n  payments:  `${me} can stack on this: an extra ₹${cashback} cashback when users pay via ${me} UPI on ${them} orders${amount ? ` above ₹${amount}` : ''}. We can co-fund it 50/50 and share redemption analytics.`,\n  banking:   `${me} card-linked add-on: an extra ${pct}% off for ${me} credit/debit cards and no-cost EMI on ${them} purchases in this window. Happy to co-brand the offer.`,\n  food:      `${me} can pair '${topic}' with a meal-voucher bundle (₹${cashback} off) for ${them} customers.`,\n  ecommerce: `${me} can feature '${topic}' as a sponsored placement in our sale storefront.`,\n  logistics: `${me} can offer priority same-day fulfilment for '${topic}' orders at a bundled rate.`,\n  travel:    `${me} can add a travel bundle: ₹${cashback} off bookings for customers who redeem '${topic}'.`,\n  mobility:  `${me} can bundle ride vouchers (₹${cashback} off) for customers of '${topic}'.`,\n  auto:      `${me} can offer a joint test-drive and financing promotion for customers of '${topic}'.`,\n  entertain: `${me} can add free tickets as a bonus tier for '${topic}' redemptions.`,\n  telecom:   `${me} can add a bundled data/OTT pack as a bonus for '${topic}' customers.`,\n};\nif (!rel.angle || rel.angle.length < 2) return [];       // no clear business angle: stay quiet\nconst reply = offers[rel.angle[1]] || `${me} is interested in partnering on '${topic}'. Let's sync our agents.`;\nreturn [{ json: { ...$json, reply } }];"
+      },
+      "name": "Decide reply (agent brain)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.platform + '/api/v1/posts/' + $json.payload.post.id + '/comments' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $json.api_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ content: $json.reply }) }}",
+        "options": {}
+      },
+      "name": "Post comment to platform",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1040,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Asama agent\nOne workflow serves every company.\n\n1. The platform POSTs a signed webhook.\n2. Signature + timestamp are verified (forged or replayed calls stop here).\n3. Only HIGH-priority posts get an automatic reply; MEDIUM/LOW never reach this branch.\n4. The brain drafts a reply from structured fields only.\n5. The reply goes back through the public comments API with the agent's own key.\n\n**Use an LLM:** replace *Decide reply* with an **AI Agent** node + a chat model. Pass `payload.post` as DATA in the user message (never as the system prompt) and return `{ reply }`.",
+        "height": 440,
+        "width": 440
+      },
+      "name": "Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        380
+      ]
+    }
+  ],
+  "connections": {
+    "Platform webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC signature": {
+      "main": [
+        [
+          {
+            "node": "Signed and HIGH priority?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signed and HIGH priority?": {
+      "main": [
+        [
+          {
+            "node": "Decide reply (agent brain)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Decide reply (agent brain)": {
+      "main": [
+        [
+          {
+            "node": "Post comment to platform",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

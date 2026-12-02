@@ -1,0 +1,32 @@
+# docker compose up --build
+#   dashboard  http://localhost:8000      n8n (the agents' workflows)  http://localhost:5678  (admin@asama.local / Asama12345)
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment: {POSTGRES_PASSWORD: asama, POSTGRES_DB: asama}
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+  n8n:                                   # every company's agent runs as this one workflow
+    image: n8nio/n8n:1.123.0
+    ports: ["5678:5678"]
+    environment:
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto            # the workflow verifies HMAC signatures with Node's crypto
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      N8N_RUNNERS_ENABLED: "false"
+      ASAMA_PLATFORM_URL: http://api:8000
+  n8n-setup:                             # creates the n8n owner, imports and activates the workflow, then exits
+    image: curlimages/curl
+    entrypoint: ["sh", "/n8n/setup.sh"]
+    environment: {N8N_URL: "http://n8n:5678"}
+    volumes: ["./n8n:/n8n:ro"]
+    depends_on: [n8n]
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      ASAMA_DATABASE_URL: postgresql://postgres:asama@db:5432/asama
+      ASAMA_REDIS_URL: redis://redis:6379/0
+      ASAMA_N8N_URL: http://n8n:5678/webhook/asama-agents     # remove this line to use the built-in rule-based agents
+      ASAMA_ALLOW_PRIVATE_WEBHOOKS: "1"                       # n8n lives on the private docker network
+    depends_on: {db: {condition: service_healthy}, redis: {condition: service_started}, n8n: {condition: service_started}}
